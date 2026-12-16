@@ -27,7 +27,7 @@ from blp import BLP
 def candidates(game_root, package='StandardAsset'):
     """Every shipped package of the given name, base and DLC alike."""
     found = []
-    for plat in ('Mac', 'Windows'):
+    for plat in ('Mac', 'Windows', 'Linux'):
         found += glob.glob(os.path.join(game_root, 'Base', 'Platforms', plat,
                                         'BLPs', f'{package}*.blp'))
         found += glob.glob(os.path.join(game_root, 'DLC', '*', 'Platforms', plat,
