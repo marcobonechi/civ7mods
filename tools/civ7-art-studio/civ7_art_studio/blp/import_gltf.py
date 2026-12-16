@@ -109,11 +109,46 @@ def pack_f16s(vals):
     return struct.pack(f'<{len(vals)}e', *vals)
 
 
-def pack_normal(n):
-    x, y, z = n
+def _sign(x):
+    return 1.0 if x >= 0.0 else -1.0
+
+
+def pack_oct(v):
+    """
+    Octahedral unit direction -> two float16 values.
+
+    Current shipped vertex layout (stride 20, components 0x9), verified against
+    StandardAsset meshes (Main_Menu card, gold spire, cloth drape, naval sail):
+
+        +0   float16 x3 position + 2B pad
+        +8   float16 x2 octahedral normal
+        +12  float16 x2 octahedral tangent (dP/du orthogonalised to the normal)
+        +16  float16 x2 UV
+
+    The earlier layout this function replaced (uint8x4 normal at +8, UV at +12,
+    UV2 at +16) made the engine read garbage octahedral normals and tangents
+    out of the packed normal bytes and the UV; positions and UV happened to
+    survive (UV sat at +16 via UV2 = UV), which is why meshes loaded with the
+    right texture but white/bright patches in game lighting.
+    """
+    x, y, z = v
+    ln = abs(x) + abs(y) + abs(z) or 1.0
+    x /= ln; y /= ln; z /= ln
+    if z < 0.0:
+        x, y = (1.0 - abs(y)) * _sign(x), (1.0 - abs(x)) * _sign(y)
+    return pack_f16s((x, y))
+
+
+def oct_decode(a, b):
+    """Inverse of pack_oct (used by the verification script)."""
+    z = 1.0 - abs(a) - abs(b)
+    if z < 0.0:
+        x = (1.0 - abs(b)) * _sign(a)
+        y = (1.0 - abs(a)) * _sign(b)
+    else:
+        x, y = a, b
     ln = (x * x + y * y + z * z) ** 0.5 or 1.0
-    q = [max(0, min(255, int(round((c / ln * 0.5 + 0.5) * 255.0)))) for c in (x, y, z)]
-    return bytes(q + [0])
+    return (x / ln, y / ln, z / ln)
 
 
 def convert(source, out_path, scale=10.0, keep_axes=False, flip_winding=False,
@@ -191,11 +226,49 @@ def convert(source, out_path, scale=10.0, keep_axes=False, flip_winding=False,
     if dz:
         lo[2] += dz; hi[2] += dz
         say(f'  grounded: shifted z by {dz:+.2f} so the base sits at 0')
-    for P, N, UV in staged:
+    # Per-vertex tangents from UV derivatives (dP/du), area-weighted, then
+    # Gram-Schmidt against the normal. The game stores the tangent as an
+    # octahedral f16 pair and expects it aligned with +U of the stored UVs.
+    tx = [[0.0, 0.0, 0.0] for _ in range(vbase)]
+    for t in range(0, len(indices) - 2, 3):
+        i0, i1, i2 = indices[t], indices[t + 1], indices[t + 2]
+        P0, _, U0 = staged[i0]; P1, _, U1 = staged[i1]; P2, _, U2 = staged[i2]
+        e1 = (P1[0] - P0[0], P1[1] - P0[1], P1[2] - P0[2])
+        e2 = (P2[0] - P0[0], P2[1] - P0[1], P2[2] - P0[2])
+        du1, dv1 = U1[0] - U0[0], U1[1] - U0[1]
+        du2, dv2 = U2[0] - U0[0], U2[1] - U0[1]
+        det = du1 * dv2 - du2 * dv1
+        if abs(det) < 1e-12:
+            continue
+        r = 1.0 / det
+        T = ((e1[0] * dv2 - e2[0] * dv1) * r,
+             (e1[1] * dv2 - e2[1] * dv1) * r,
+             (e1[2] * dv2 - e2[2] * dv1) * r)
+        w = ((e1[1] * e2[2] - e1[2] * e2[1]) ** 2 +
+             (e1[2] * e2[0] - e1[0] * e2[2]) ** 2 +
+             (e1[0] * e2[1] - e1[1] * e2[0]) ** 2) ** 0.5
+        for vi in (i0, i1, i2):
+            a = tx[vi]
+            a[0] += T[0] * w; a[1] += T[1] * w; a[2] += T[2] * w
+
+    for i, (P, N, UV) in enumerate(staged):
+        ln = (N[0] * N[0] + N[1] * N[1] + N[2] * N[2]) ** 0.5 or 1.0
+        n = (N[0] / ln, N[1] / ln, N[2] / ln)
+        t = tx[i]
+        d = t[0] * n[0] + t[1] * n[1] + t[2] * n[2]
+        t = (t[0] - d * n[0], t[1] - d * n[1], t[2] - d * n[2])
+        lt = (t[0] * t[0] + t[1] * t[1] + t[2] * t[2]) ** 0.5
+        if lt < 1e-8:
+            ax = (1.0, 0.0, 0.0) if abs(n[0]) < 0.9 else (0.0, 1.0, 0.0)
+            t = (n[1] * ax[2] - n[2] * ax[1],
+                 n[2] * ax[0] - n[0] * ax[2],
+                 n[0] * ax[1] - n[1] * ax[0])
+            lt = (t[0] * t[0] + t[1] * t[1] + t[2] * t[2]) ** 0.5 or 1.0
+        t = (t[0] / lt, t[1] / lt, t[2] / lt)
         verts += pack_f16s((P[0], P[1], P[2] + dz)) + b'\0\0'
-        verts += pack_normal(N)
+        verts += pack_oct(n)
+        verts += pack_oct(t)
         verts += pack_f16s(UV)
-        verts += pack_f16s(UV)                       # UV2 mirrors UV0
 
     index_bytes = struct.pack(f'<{len(indices)}I', *indices)
     payload = bytes(verts) + index_bytes
